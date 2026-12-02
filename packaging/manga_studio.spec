@@ -54,14 +54,14 @@ for _folder in ("platforms", "styles", "imageformats", "iconengines", "generic",
         datas.append((str(_source), f"PySide6/plugins/{_folder}"))
 
 analysis = Analysis(
-    ["run_studio.py"],
+    ["scripts/run_studio.py"],
     pathex=[],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     runtime_hooks=[],
-    # Not used by the studio. tkinter / customtkinter belong to the older floating tool.
+    # Excluded unused packages to keep the bundle compact.
     excludes=["matplotlib", "pytest", "IPython", "notebook", "PyQt5", "PyQt6",
               "tkinter", "customtkinter"],
     noarchive=False,

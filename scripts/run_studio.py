@@ -1,7 +1,6 @@
 """Launch Manga Studio (the project-based translation workbench).
 
-Double-click ``run_studio.bat`` or run this file. The older floating tool is
-still available through ``run_gui.py`` until the studio reaches feature parity.
+Double-click ``run_studio.bat`` or run this file.
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ def _prepare_environment() -> None:
 
 def _add_source_root() -> None:
     if not getattr(sys, "frozen", False):
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 _prepare_environment()

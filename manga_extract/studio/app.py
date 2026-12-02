@@ -32,21 +32,13 @@ def _splash_pixmap(dpr: float):
     return pixmap
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    # Must run before PySide6 is imported (see bootstrap for why).
-    from .bootstrap import prepare_windows_dlls
-
-    prepare_windows_dlls()
-
+def launch_with_app(app, argv: Optional[List[str]] = None):
+    """在已有 QApplication 上显示 Splash 并构建 Manga Studio 主窗口。"""
     from PySide6.QtCore import Qt
-    from PySide6.QtGui import QFont, QIcon
-    from PySide6.QtWidgets import QApplication, QSplashScreen
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QSplashScreen
 
-    app = QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName("MangaStudio")
-    app.setFont(QFont("Microsoft YaHei UI", 9))
-
-    # Window and taskbar icon; the executable carries the same one (manga_studio.spec).
     from .config import APP_ICON_PATH
 
     if APP_ICON_PATH.is_file():
@@ -73,6 +65,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         # A check run must leave no trace in the user's settings.
         config.save = lambda *args, **kwargs: None
         SelfTest(window, selftest_path)
+    return window
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    # Must run before PySide6 is imported (see bootstrap for why).
+    from .bootstrap import prepare_windows_dlls
+
+    prepare_windows_dlls()
+
+    from PySide6.QtGui import QFont
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication(argv if argv is not None else sys.argv)
+    app.setFont(QFont("Microsoft YaHei UI", 9))
+    _window = launch_with_app(app, argv)
     return app.exec()
 
 

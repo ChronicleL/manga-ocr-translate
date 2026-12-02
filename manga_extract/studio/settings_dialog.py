@@ -48,7 +48,7 @@ from .settings_text import (
     parse_temperature,
     parse_threads,
 )
-from .ui_common import BG_DARK, BG_LIGHT
+from .ui_common import BG_DARK, BG_LIGHT, apply_titlebar_theme
 
 # builder(config) -> translator with .translate(list[str]); replaced in tests.
 TranslatorBuilder = Callable[[TranslationConfig], object]
@@ -83,19 +83,21 @@ class SettingsDialog(QDialog):
     """After ``exec()`` is accepted: ``result_translation`` and ``result_engine`` are set."""
 
     def __init__(self, parent: Optional[QWidget], translation_config: TranslationConfig,
-                 engine_config: EngineConfig, devices: List[str],
+                 engine_config: Optional[EngineConfig], devices: List[str],
                  translator_builder: Optional[TranslatorBuilder] = None,
-                 style: Optional[Tuple[str, float]] = None) -> None:
+                 style: Optional[Tuple[str, float]] = None,
+                 novel_mode: bool = False) -> None:
         super().__init__(parent)
         self._style = style                                       # (font path, size scale) or None
+        self._novel_mode = novel_mode
         self.setWindowTitle("设置")
         self.setModal(True)
-        self.resize(660, 780)
+        self.resize(660, 680 if novel_mode else 780)
         self.setMinimumSize(560, 460)
 
         self.config = copy.deepcopy(translation_config)          # edited copy (identity kept)
         self.config.ensure_profiles()
-        self.engine = engine_config
+        self.engine = engine_config or EngineConfig()
         self.result_translation: Optional[TranslationConfig] = None
         self.result_engine: Optional[EngineConfig] = None
         self.result_style: Optional[Tuple[str, float]] = None
@@ -114,8 +116,11 @@ class SettingsDialog(QDialog):
         column.addWidget(self._build_ai_card())
         if style is not None:
             column.addWidget(self._build_typeset_card(*style))
-        column.addWidget(self._build_lang_card(self.engine))
-        column.addWidget(self._build_perf_card(devices))
+        if novel_mode:
+            column.addWidget(self._build_novel_lang_card())
+        else:
+            column.addWidget(self._build_lang_card(self.engine))
+            column.addWidget(self._build_perf_card(devices))
         column.addStretch(1)
 
         scroll = SmoothScrollArea(self)
@@ -315,8 +320,18 @@ class SettingsDialog(QDialog):
             f"{font.family()} · 示例字号 {preview_size}px（24px × {round(scale * 100)}%；"
             "实际排版字号会按文本框自动适配）")
 
-    _LANG_LABELS = {"ja": "日文", "ko": "韩文"}
-    _LANG_CODES  = {"日文": "ja", "韩文": "ko"}
+    _LANG_LABELS = {"ja": "日文", "ko": "韩文", "en": "英文"}
+    _LANG_CODES  = {"日文": "ja", "韩文": "ko", "英文": "en"}
+
+    def _build_novel_lang_card(self) -> QFrame:
+        frame, box = self._card("小说原文语言")
+        self.primary_lang_box = ComboBox(frame)
+        for code in ("ja", "en", "ko"):
+            self.primary_lang_box.addItem(self._LANG_LABELS[code])
+        current_label = self._LANG_LABELS.get(self.config.source_lang, "日文")
+        self.primary_lang_box.setCurrentText(current_label)
+        box.addLayout(self._row("原文语言", self.primary_lang_box, stretch=-1))
+        return frame
 
     def _build_lang_card(self, engine_config: EngineConfig) -> QFrame:
         from ..runtime import PRIMARY_LANGS  # noqa: PLC0415
@@ -394,6 +409,11 @@ class SettingsDialog(QDialog):
             f"#settingsCard {{ background: {card}; border: 1px solid {border}; border-radius: 8px; }}"
             f"#fontPreview {{ background: {preview_bg}; color: {preview_color}; "
             f"border: 1px solid {border}; border-radius: 4px; padding: 2px 6px; }}")
+        apply_titlebar_theme(self, dark)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        apply_titlebar_theme(self, isDarkTheme())
 
     # -- AI profiles ------------------------------------------------------------
     def _active_index(self) -> int:
@@ -511,24 +531,24 @@ class SettingsDialog(QDialog):
         self.store_profile()
         self.config.web_engine = WEB_ENGINES.get(self.engine_box.currentText(), "google")
         self.config.target_lang = TARGET_LANGUAGES.get(self.lang_box.currentText(), "zh-CN")
-        # source_lang driven by primary_lang selection
         primary_lang = self._LANG_CODES.get(self.primary_lang_box.currentText(), "ja")
         self.config.source_lang = primary_lang
         self.result_translation = self.config
         if self._style is not None:
             self.result_style = (self._font_paths[self.font_box.currentIndex()],
                                  FONT_SCALE_CHOICES[self.scale_box.currentIndex()])
-        code = self._device_codes[self.device_box.currentIndex()] if self._device_codes else "auto"
-        try:
-            batch = int(self.batch_box.currentText())
-        except ValueError:
-            batch = 1
-        self.result_engine = EngineConfig(
-            device=code, threads=parse_threads(self.threads_edit.text()),
-            ocr_batch=min(MAX_OCR_BATCH, max(1, batch)),
-            primary_lang=primary_lang,
-            ko_ocr_model=self.ko_model_edit.text().strip(),
-            eng_ocr_enabled=self.eng_ocr_check.isChecked(),
-            eng_ocr_model=self.eng_model_edit.text().strip(),
-        ).normalized()
+        if not self._novel_mode:
+            code = self._device_codes[self.device_box.currentIndex()] if self._device_codes else "auto"
+            try:
+                batch = int(self.batch_box.currentText())
+            except ValueError:
+                batch = 1
+            self.result_engine = EngineConfig(
+                device=code, threads=parse_threads(self.threads_edit.text()),
+                ocr_batch=min(MAX_OCR_BATCH, max(1, batch)),
+                primary_lang=primary_lang,
+                ko_ocr_model=self.ko_model_edit.text().strip(),
+                eng_ocr_enabled=self.eng_ocr_check.isChecked(),
+                eng_ocr_model=self.eng_model_edit.text().strip(),
+            ).normalized()
         super().accept()

@@ -13,8 +13,10 @@ engine_config.json
 
 # Local studio window state (theme, recent projects, geometry)
 studio_config.json
+novel_config.json
 
 # Local scratch / outputs
+backups/
 _scratch/
 .ref/
 out/

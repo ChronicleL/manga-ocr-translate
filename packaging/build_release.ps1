@@ -1,17 +1,11 @@
 ﻿# Build the Windows release: PyInstaller bundle, a --selftest smoke check, and a zip.
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File packaging\build_release.ps1
-#         powershell -ExecutionPolicy Bypass -File packaging\build_release.ps1 -App legacy
 #
-#   -App studio   (default) Manga Studio, the PySide6 workbench
-#   -App legacy   the older floating tool (customtkinter)
-#
-# Output: dist\<name>\             the runnable folder
-#         dist\<name>-win64.zip    release asset
+# Output: dist\MangaStudio\             the runnable folder
+#         dist\MangaStudio-win64.zip    release asset
 
 param(
-    [ValidateSet("studio", "legacy")]
-    [string]$App = "studio",
     [switch]$SkipSelfTest
 )
 
@@ -20,11 +14,9 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-if ($App -eq "studio") {
-    $spec = "manga_studio.spec"; $name = "MangaStudio"; $readme = "README_studio.txt"
-} else {
-    $spec = "manga_ocr_translate.spec"; $name = "MangaOcrTranslate"; $readme = "README.txt"
-}
+$spec = "packaging\manga_studio.spec"
+$name = "MangaStudio"
+$readme = "README_studio.txt"
 
 $python = Join-Path $root ".venv\Scripts\python.exe"
 $pyinstaller = Join-Path $root ".venv\Scripts\pyinstaller.exe"
@@ -34,7 +26,7 @@ if (-not (Test-Path $python)) {
 }
 if (-not (Test-Path $pyinstaller)) {
     Write-Host "未安装 PyInstaller，正在安装…"
-    & $python -m pip install -r "requirements-build.txt"
+    & $python -m pip install -r "requirements\requirements-build.txt"
 }
 if (-not (Test-Path (Join-Path $root "models\comic-text-detector.onnx"))) {
     Write-Host "检测模型缺失，先下载…"
@@ -49,7 +41,7 @@ if (-not (Test-Path $dist)) {
     throw "打包失败：未生成 $dist"
 }
 
-if ($App -eq "studio" -and -not $SkipSelfTest) {
+if (-not $SkipSelfTest) {
     # Start the built program, wait for the models to load, read its verdict.
     Write-Host "== 冒烟检查（--selftest，首次约需 20 秒）=="
     $result = Join-Path $root "dist\selftest-result.txt"
