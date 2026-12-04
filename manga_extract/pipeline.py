@@ -18,21 +18,31 @@ from .reading_order import TextBlock, group_text_lines
 _DEFAULT_LANG = "default"
 
 
-def clean_ocr_text(text: str) -> str:
+_FULLWIDTH_TRANS = str.maketrans(
+    {chr(0xFF01 + i): chr(0x21 + i) for i in range(94)} | {0x3000: ord(" ")}
+)
+
+
+def clean_ocr_text(text: str, language: str = "unknown") -> str:
     """Clean up common OCR artifacts in manga speech bubbles.
 
     - Vertical ellipsis (… / ⋯) is frequently misrecognized as colons (： or :)
       at the beginning or end of lines.
     - Stray punctuation or noise around speech bubble boundaries.
+    - Fullwidth ASCII letters/digits in English blocks are normalized to halfwidth.
     """
     if not text:
         return ""
     cleaned = text.strip()
+    if language == "eng":
+        cleaned = cleaned.translate(_FULLWIDTH_TRANS)
     # 句首误识别的冒号转换为省略号 (例如 "：ごめん" -> "…ごめん")
     if cleaned.startswith(("：", ":")):
         cleaned = re.sub(r"^[：:]+", "…", cleaned)
-    # 句末误识别的冒号转换为省略号 (例如 "そんな：" -> "そんな…")
-    if cleaned.endswith(("：", ":")):
+    # 句末误识别的冒号转换为省略号（英文以字母/数字结尾的正常冒号如 "ASSESSMENT:" 保留）
+    if cleaned.endswith(("：", ":")) and not (
+        language == "eng" or re.search(r"[A-Za-z0-9]\s*:$", cleaned)
+    ):
         cleaned = re.sub(r"[：:]+$", "…", cleaned)
     # 孤立全半角冒号
     if cleaned in (":", "："):
@@ -40,6 +50,39 @@ def clean_ocr_text(text: str) -> str:
     # 清洗句首的多余逗号或顿号噪点 (例如 "、佐々木さんに" -> "佐々木さんに")
     cleaned = re.sub(r"^[、，,\s]+", "", cleaned)
     return cleaned
+
+
+def _join_lines(
+    lines: Sequence["ExtractedLine"],
+    language: str = "unknown",
+    vertical: bool = False,
+) -> str:
+    """Join line texts cleanly: vertical/CJK joins tightly, horizontal Latin inserts spaces."""
+    parts = [line.text.strip() for line in lines if line.text and line.text.strip()]
+    if not parts:
+        return ""
+    if vertical:
+        return "".join(parts)
+
+    out = parts[0]
+    for nxt in parts[1:]:
+        is_ascii_join = bool(
+            re.search(r"[A-Za-z0-9.,!?;:'\")\]\-]$", out)
+            and re.match(r"^[A-Za-z0-9(\"'\[$]", nxt)
+        )
+        if language == "eng" or is_ascii_join:
+            if (
+                len(out) >= 2
+                and out.endswith("-")
+                and out[-2].islower()
+                and nxt[0].islower()
+            ):
+                out = out[:-1] + nxt
+            else:
+                out = f"{out} {nxt}"
+        else:
+            out = f"{out}{nxt}"
+    return out
 
 
 @dataclass
@@ -64,7 +107,8 @@ class ExtractedBlock:
 
     @property
     def text(self) -> str:
-        return clean_ocr_text("".join(line.text for line in self.lines))
+        joined = _join_lines(self.lines, language=self.language, vertical=self.vertical)
+        return clean_ocr_text(joined, language=self.language)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -210,15 +254,27 @@ class MangaExtractor:
         lang_slots: Dict[str, List[Tuple[int, int, np.ndarray]]] = {}
         total_crops = 0
 
+        # When English blocks form the strict majority of a page and an English
+        # recognizer is loaded, horizontal blocks mislabeled as "ja"/"unknown"
+        # (common on stylized/bold webtoon bubbles) should also route to "eng".
+        eng_majority = (
+            "eng" in self._recognizers
+            and sum(1 for b in blocks if b.language == "eng")
+            > sum(1 for b in blocks if b.language != "eng")
+        )
+
         for block in blocks:
+            eff_lang = block.language
+            if eng_majority and not block.vertical and eff_lang != "eng":
+                eff_lang = "eng"
             extracted = ExtractedBlock(
                 xyxy=list(block.xyxy),
-                language=block.language,
+                language=eff_lang,
                 vertical=block.vertical,
             )
             # Pick the recognizer for this block's language; fall back to "default".
-            rec_key = (block.language
-                       if block.language in self._recognizers
+            rec_key = (eff_lang
+                       if eff_lang in self._recognizers
                        else _DEFAULT_LANG)
             rec = self._recognizers.get(rec_key)
             for polygon in block.lines:
@@ -257,7 +313,8 @@ class MangaExtractor:
                 ocr_cb = _progress if on_progress else None
                 texts = _recognize_all(rec, crops_for_rec, on_progress=ocr_cb)
                 for (block_index, line_index, _), text in zip(slot_list, texts):
-                    result_blocks[block_index].lines[line_index].text = clean_ocr_text(text)
+                    blk = result_blocks[block_index]
+                    blk.lines[line_index].text = clean_ocr_text(text, language=blk.language)
 
         return PageResult(
             source=source,
@@ -306,6 +363,7 @@ class MangaExtractor:
                 int(primary.xyxy[2]) + x1, int(primary.xyxy[3]) + y1,
             ]
             vertical = primary.vertical
+            detected_lang = getattr(primary, "language", "unknown") or "unknown"
             line_polys: List[List[List[float]]] = []
             for blk in sub_blocks:
                 for poly in blk.lines:
@@ -314,12 +372,14 @@ class MangaExtractor:
             # Fallback: treat the entire rectangle as one line.
             result_xyxy = [x1, y1, x2, y2]
             vertical = False
+            detected_lang = "eng" if ("eng" in self._recognizers and _DEFAULT_LANG not in self._recognizers) else "ja"
             line_polys = [[[float(x1), float(y1)], [float(x2), float(y1)],
                            [float(x2), float(y2)], [float(x1), float(y2)]]]
 
-        extracted = ExtractedBlock(xyxy=result_xyxy, language="ja", vertical=vertical)
+        extracted = ExtractedBlock(xyxy=result_xyxy, language=detected_lang, vertical=vertical)
 
-        recognizer = self._recognizer
+        rec_key = detected_lang if detected_lang in self._recognizers else _DEFAULT_LANG
+        recognizer = self._recognizers.get(rec_key, self._recognizer)
         if recognizer is not None and line_polys:
             crops = [crop_polygon_region(image, poly) for poly in line_polys]
             crops = [c for c in crops if c is not None]
@@ -328,7 +388,7 @@ class MangaExtractor:
                 for poly, text in zip(line_polys, texts):
                     extracted.lines.append(ExtractedLine(
                         polygon=poly,
-                        text=clean_ocr_text(text),
+                        text=clean_ocr_text(text, language=detected_lang),
                     ))
 
         return extracted

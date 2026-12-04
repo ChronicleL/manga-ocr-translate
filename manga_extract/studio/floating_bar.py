@@ -36,6 +36,7 @@ class FloatingBar(QFrame):
     channelChosen = Signal(str)
     overlayToggled = Signal(bool)
     boxesToggled = Signal(bool)
+    webtoonRequested = Signal()
     fitRequested = Signal()
     zoomInRequested = Signal()
     zoomOutRequested = Signal()
@@ -55,6 +56,8 @@ class FloatingBar(QFrame):
         self.boxes_button = TransparentToggleToolButton(FIF.VIEW, self)
         self.boxes_button.setChecked(True)
         self.boxes_button.toggled.connect(self.boxesToggled)
+        self.webtoon_button = TransparentToolButton(FIF.SCROLL, self)
+        self.webtoon_button.clicked.connect(self.webtoonRequested)
 
         self.zoom_out_button = TransparentToolButton(FIF.ZOOM_OUT, self)
         self.zoom_out_button.clicked.connect(self.zoomOutRequested)
@@ -68,6 +71,7 @@ class FloatingBar(QFrame):
 
         for button, tip in (
             (self.boxes_button, "显示 / 隐藏文本块框"),
+            (self.webtoon_button, hint("条漫下拉阅读模式", "toggle_webtoon_mode")),
             (self.zoom_out_button, "缩小（Ctrl + 滚轮）"),
             (self.zoom_in_button, "放大（Ctrl + 滚轮）"),
             (self.fit_button, "适应窗口（双击画布）"),
@@ -84,6 +88,7 @@ class FloatingBar(QFrame):
         row.addWidget(VerticalSeparator(self))
         row.addWidget(self.overlay_button)
         row.addWidget(self.boxes_button)
+        row.addWidget(self.webtoon_button)
         row.addWidget(VerticalSeparator(self))
         row.addWidget(self.zoom_out_button)
         row.addWidget(self.zoom_label)

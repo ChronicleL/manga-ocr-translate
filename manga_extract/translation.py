@@ -323,6 +323,31 @@ class AIConfig:
     max_concurrency: int = 3
 
 
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def infer_source_lang(texts: Sequence[str], fallback: str = "ja") -> str:
+    """Infer the actual source language of a text batch from Unicode script counts."""
+    joined = " ".join(t for t in texts if t)
+    if not joined:
+        return fallback
+    kana_count = len(_KANA_RE.findall(joined))
+    hangul_count = len(_HANGUL_RE.findall(joined))
+    cjk_count = len(_CJK_RE.findall(joined))
+    latin_count = len(_LATIN_RE.findall(joined))
+    non_latin = kana_count + hangul_count + cjk_count
+    if latin_count >= 2 and (non_latin == 0 or latin_count > non_latin * 3):
+        return "en"
+    if hangul_count > 0 and kana_count == 0:
+        return "ko"
+    if kana_count > 0:
+        return "ja"
+    return fallback
+
+
 class AITranslator(BaseTranslator):
     """Any OpenAI-compatible ``/chat/completions`` endpoint."""
 
@@ -333,7 +358,8 @@ class AITranslator(BaseTranslator):
     # *before* the output-format rules instead of trailing them: instructions
     # placed last tend to be outweighed by an earlier default tone.
     DEFAULT_STYLE = "译文要自然、口语化。"
-    _LANG_NAMES = {"ja": "日文", "ko": "韩文", "en": "英文"}
+    _LANG_NAMES = {"ja": "日文", "ko": "韩文", "en": "英文", "eng": "英文"}
+    _TARGET_NAMES = {"zh-CN": "简体中文", "zh-TW": "繁体中文", "en": "English"}
 
     def __init__(self, config: AIConfig, target_lang: str = "zh-CN",
                  source_lang: str = "ja") -> None:
@@ -356,26 +382,42 @@ class AITranslator(BaseTranslator):
         with self._api_request_count_lock:
             return self._api_request_count
 
-    def system_prompt(self) -> str:
+    def system_prompt(self, source_lang: Optional[str] = None) -> str:
         """Built-in role/format rules with the user's style requirement inside."""
-        src_name = self._LANG_NAMES.get(self.source_lang, self.source_lang)
+        lang = source_lang or self.source_lang
+        src_name = self._LANG_NAMES.get(lang, lang)
+        tgt_name = self._TARGET_NAMES.get(self.target_lang, "简体中文")
+        if lang in ("en", "eng"):
+            rule3 = (
+                "3. 英文条漫对白常为全大写，请注意区分专有名词、游戏/奇幻术语与普通口语感叹词，"
+                "译文需自然流畅、符合中文条漫阅读语感，避免生硬词对词直译；\n\n"
+            )
+        else:
+            rule3 = (
+                "3. 若条目中遇到开头的冒号‘：’或多余句点，通常是竖排省略号的 OCR 误识别，"
+                "请按省略号停顿理解并还原为‘……’；\n\n"
+            )
+        style = (self.config.prompt or "").strip() or self.DEFAULT_STYLE
+        override_note = ""
+        if lang in ("en", "eng") and "日文" in style:
+            override_note = "注意：当前实际待译文本为英文漫画对白，请按英文漫画语境理解并忽略风格说明中提及的日文字样。\n"
         head = (
             f"你是资深的{src_name}漫画翻译与本地化专家。\n\n"
             "【上下文连贯与气泡拆分规则】\n"
             f"用户输入的是按漫画阅读顺序排布的 JSON 字符串数组，来自同一页中的各个对白气泡。\n"
             "1. 连续的条目往往是【同一个完整长句】被分镜气泡拆分后的片段。请务必通读前后所有条目，"
-            "结合整页语境理清主谓宾关系、说话人身份及情感语境（如内疚、自责、情绪起伏等），切勿孤立割裂理解；\n"
+            "结合整页语境理清主谓宾关系、说话人身份及情感语境（如紧张、吐槽、内疚、兴奋等），切勿孤立割裂理解；\n"
             "2. 保持条目数量与顺序完全一致。即使某个条目只是半句话，也请将其翻译为对应的半句自然译文，"
             "严禁合并或丢弃条目；\n"
-            "3. 若条目中遇到开头的冒号‘：’或多余句点，通常是竖排省略号的 OCR 误识别，请按省略号停顿理解并还原为‘……’；\n\n"
+            f"{rule3}{override_note}"
             "【风格要求（优先于默认语气，必须严格遵守）】\n"
         )
         tail = (
             "\n\n【输出格式】\n"
-            f"把用户给出的每一条{src_name}按上面的要求翻译成简体中文，保持条目数量与顺序完全不变，"
-            "不要合并或拆分条目，不要加解释。只输出一个标准的 JSON 字符串数组，每个元素对应一条译文。"
+            f"把用户给出的每一条{src_name}按上面的要求翻译成{tgt_name}，保持条目数量与顺序完全不变，"
+            "不要合并或拆分条目，不要加解释。"
+            '只输出一个 JSON 对象 `{"translations": ["译文1", ...]}`（数组元素数必须严格等于输入条目数）。'
         )
-        style = (self.config.prompt or "").strip() or self.DEFAULT_STYLE
         return f"{head}{style}{tail}"
 
     def translate(self, texts: Sequence[str]) -> List[str]:
@@ -400,13 +442,15 @@ class AITranslator(BaseTranslator):
         headers = {"Authorization": f"Bearer {self.config.api_key}"} if self.config.api_key else {}
         use_json_format = url not in _NO_JSON_FORMAT_URLS
         use_reasoning_effort = self.config.disable_thinking and (url not in _NO_REASONING_EFFORT_URLS)
+        eff_lang = infer_source_lang(items, self.source_lang)
+        sys_prompt = self.system_prompt(source_lang=eff_lang)
 
         for attempt in range(2):
             payload: dict = {
                 "model": self.config.model,
                 "temperature": self.config.temperature,
                 "messages": [
-                    {"role": "system", "content": self.system_prompt()},
+                    {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": json.dumps(items, ensure_ascii=False)},
                 ],
             }
@@ -487,10 +531,17 @@ def _parse_json_array(content: str) -> List[str]:
         if isinstance(parsed_dict, dict):
             for v in parsed_dict.values():
                 if isinstance(v, list):
-                    return [str(item).strip() for item in v]
+                    extracted_list: List[str] = []
+                    for item in v:
+                        if isinstance(item, dict):
+                            val = item.get("text") or item.get("translation") or ""
+                            extracted_list.append(str(val).strip())
+                        else:
+                            extracted_list.append(str(item).strip())
+                    return extracted_list
             def _sort_key(k: Any):
                 nums = re.findall(r"\d+", str(k))
-                return int(nums[0]) if nums else str(k)
+                return (0, int(nums[0])) if nums else (1, str(k))
             sorted_items = sorted(parsed_dict.items(), key=lambda kv: _sort_key(kv[0]))
             return [str(v).strip() for _, v in sorted_items]
 
@@ -586,9 +637,9 @@ class TranslationConfig:
         except (json.JSONDecodeError, TypeError, ValueError):
             return cls()
 
-    def build_translator(self) -> BaseTranslator:
+    def build_translator(self, source_lang: Optional[str] = None) -> BaseTranslator:
         """Create the translator selected by this configuration."""
-        sl = self.source_lang or "ja"
+        sl = source_lang or self.source_lang or "ja"
         if self.mode == "ai":
             if not self.ai.api_key:
                 raise TranslationError("AI 翻译需要先在「翻译设置」里填写 API Key")

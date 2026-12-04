@@ -30,6 +30,10 @@ SEG_THRESH = 0.3
 BOX_SCORE_THRESH = 0.6
 UNCLIP_RATIO = 1.5
 MAX_CANDIDATES = 1000
+LONG_STRIP_RATIO = 2.2
+LONG_STRIP_MIN_HEIGHT = 2048
+TILE_MAX_HEIGHT = 1800
+TILE_MIN_OVERLAP = 256
 
 # Index 0 -> horizontal/English text, index 1 -> vertical/Japanese text.
 LANG_LIST: Tuple[str, ...] = ("eng", "ja", "unknown")
@@ -314,7 +318,19 @@ class ComicTextDetector:
         return np.ascontiguousarray(blob), (dw, dh)
 
     def detect(self, img_bgr: np.ndarray) -> PageDetection:
-        """Detect text blocks and lines in a BGR page image."""
+        """Detect text blocks and lines in a BGR page image.
+
+        Tall webtoon strips (height > 2.2 * width and > 2048 px) are automatically
+        processed with overlapping vertical tiles so small speech bubbles are not
+        crushed inside the fixed 1024x1024 detector input.
+        """
+        im_h, im_w = img_bgr.shape[:2]
+        if im_h > im_w * LONG_STRIP_RATIO and im_h > max(int(self.input_size * 1.5), LONG_STRIP_MIN_HEIGHT):
+            return self._detect_tiled(img_bgr)
+        return self._detect_single(img_bgr)
+
+    def _detect_single(self, img_bgr: np.ndarray) -> PageDetection:
+        """Run single-pass detection on a page or tile image."""
         im_h, im_w = img_bgr.shape[:2]
         blob, (dw, dh) = self._preprocess(img_bgr)
 
@@ -335,6 +351,49 @@ class ComicTextDetector:
         )
         mask = self._postprocess_mask(seg, im_w, im_h, dw, dh)
         return PageDetection(im_w, im_h, blocks, lines, scores, mask)
+
+    def _detect_tiled(self, img_bgr: np.ndarray) -> PageDetection:
+        """Run overlapping vertical sliding-window detection on tall webtoon strips."""
+        im_h, im_w = img_bgr.shape[:2]
+        tile_h = max(self.input_size, min(TILE_MAX_HEIGHT, int(round(im_w * 1.6))))
+        overlap = max(TILE_MIN_OVERLAP, tile_h // 4)
+        stride = max(128, tile_h - overlap)
+
+        slices: List[Tuple[int, int]] = []
+        y = 0
+        while y < im_h:
+            y2 = min(im_h, y + tile_h)
+            y1 = max(0, y2 - tile_h)
+            if not slices or slices[-1] != (y1, y2):
+                slices.append((y1, y2))
+            if y2 >= im_h:
+                break
+            y += stride
+
+        full_mask = np.zeros((im_h, im_w), dtype=np.uint8)
+        raw_blocks: List[Tuple[Tuple[int, int, int, int], str, float, bool]] = []
+        raw_lines: List[Tuple[np.ndarray, float, bool]] = []
+
+        for y1, y2 in slices:
+            det = self._detect_single(img_bgr[y1:y2])
+            full_mask[y1:y2] = np.maximum(full_mask[y1:y2], det.mask)
+            cur_h = y2 - y1
+
+            for blk in det.blocks:
+                bx1, by1, bx2, by2 = blk.xyxy
+                clipped = ((y1 > 0) and (by1 <= 4)) or ((y2 < im_h) and (by2 >= cur_h - 4))
+                raw_blocks.append(((bx1, by1 + y1, bx2, by2 + y1), blk.language, blk.confidence, clipped))
+
+            for poly, score in zip(det.lines, det.line_scores):
+                ly1, ly2 = float(poly[:, 1].min()), float(poly[:, 1].max())
+                clipped = ((y1 > 0) and (ly1 <= 3)) or ((y2 < im_h) and (ly2 >= cur_h - 3))
+                gpoly = poly.copy()
+                gpoly[:, 1] += y1
+                raw_lines.append((gpoly, float(score), clipped))
+
+        kept_blocks = _dedup_tiled_blocks(raw_blocks, self.nms_iou_thresh)
+        kept_lines, kept_scores = _dedup_tiled_lines(raw_lines)
+        return PageDetection(im_w, im_h, kept_blocks, kept_lines, kept_scores, full_mask)
 
     @staticmethod
     def _postprocess_blocks(
@@ -390,3 +449,80 @@ class ComicTextDetector:
         m = (m * 255).astype(np.uint8)
         m = m[: m.shape[0] - dh, : m.shape[1] - dw]
         return cv2.resize(m, (im_w, im_h), interpolation=cv2.INTER_LINEAR)
+
+
+def _box_overlap_ratios(
+    a: Tuple[float, float, float, float],
+    b: Tuple[float, float, float, float],
+) -> Tuple[float, float]:
+    """Return ``(iou, inter_over_min_area)`` for two axis-aligned boxes."""
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0, 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    area_a = max(0.0, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(0.0, (b[2] - b[0]) * (b[3] - b[1]))
+    union = area_a + area_b - inter
+    min_area = min(area_a, area_b)
+    return (
+        inter / union if union > 0 else 0.0,
+        inter / min_area if min_area > 0 else 0.0,
+    )
+
+
+def _dedup_tiled_blocks(
+    candidates: List[Tuple[Tuple[int, int, int, int], str, float, bool]],
+    iou_thresh: float = NMS_IOU_THRESH,
+) -> List[TextBlockDetection]:
+    """Merge overlapping block detections across vertical tiles, preferring unclipped boxes."""
+    if not candidates:
+        return []
+    ordered = sorted(candidates, key=lambda c: (not c[3], c[2]), reverse=True)
+    kept: List[TextBlockDetection] = []
+    for xyxy, lang, conf, _clipped in ordered:
+        duplicate = False
+        for prev in kept:
+            if prev.xyxy[3] <= xyxy[1] or xyxy[3] <= prev.xyxy[1]:
+                continue
+            iou, cover = _box_overlap_ratios(xyxy, prev.xyxy)
+            if iou > iou_thresh or cover > 0.65:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(TextBlockDetection(xyxy=xyxy, language=lang, confidence=conf))
+    return kept
+
+
+def _dedup_tiled_lines(
+    candidates: List[Tuple[np.ndarray, float, bool]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Merge overlapping text-line quads across vertical tiles, preferring unclipped lines."""
+    if not candidates:
+        return np.zeros((0, 4, 2), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+    ordered = sorted(candidates, key=lambda c: (not c[2], c[1]), reverse=True)
+    kept_polys: List[np.ndarray] = []
+    kept_boxes: List[Tuple[float, float, float, float]] = []
+    kept_scores: List[float] = []
+    for poly, score, _clipped in ordered:
+        box = (
+            float(poly[:, 0].min()),
+            float(poly[:, 1].min()),
+            float(poly[:, 0].max()),
+            float(poly[:, 1].max()),
+        )
+        duplicate = False
+        for pbox in kept_boxes:
+            if pbox[3] <= box[1] or box[3] <= pbox[1]:
+                continue
+            iou, cover = _box_overlap_ratios(box, pbox)
+            if iou > 0.45 or cover > 0.65:
+                duplicate = True
+                break
+        if not duplicate:
+            kept_polys.append(poly)
+            kept_boxes.append(box)
+            kept_scores.append(score)
+    return np.stack(kept_polys).astype(np.float32), np.asarray(kept_scores, dtype=np.float32)

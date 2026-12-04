@@ -47,7 +47,7 @@ from qfluentwidgets import (
     setThemeColor,
 )
 
-from ..translation import WEB_ENGINES, TranslationConfig, TranslationError
+from ..translation import WEB_ENGINES, TranslationConfig, TranslationError, infer_source_lang
 from .blocks_panel import BlocksPanel
 from .canvas import CanvasPane
 from .capture_qt import ScreenCapture
@@ -67,10 +67,11 @@ from .settings_dialog import SettingsDialog, apply_translation_settings
 from .shortcuts import SHORTCUTS, hint
 from .ui_common import BG_DARK, BG_LIGHT, STATUS_BUSY, STATUS_QUEUED, system_accent
 from .web_dialog import WebImportDialog
+from .webtoon_view import WebtoonReaderPane
 from .workers import EngineWorker, TranslationWorker, default_extractor_factory
 
 APP_TITLE = "漫画汉化工作台"
-OVERLAY_CACHE_PAGES = 4
+OVERLAY_CACHE_PAGES = 16
 _THEMES = {"auto": Theme.AUTO, "light": Theme.LIGHT, "dark": Theme.DARK}
 _THEME_LABELS = {"auto": "跟随系统", "light": "浅色", "dark": "深色"}
 IMAGE_FILTER = "图片 (" + " ".join(f"*{s}" for s in sorted(IMAGE_SUFFIXES)) + ");;所有文件 (*.*)"
@@ -188,6 +189,10 @@ class MainWindow(QMainWindow):
         self._prev_status: Dict[str, str] = {}
         self._failures: List[Tuple[int, str]] = []        # recognition errors awaiting one report
         self._overlay_pref = False                        # the user's last original/overlay choice
+        self._webtoon_mode = False                        # single-page canvas vs continuous scroll
+        self._webtoon_focus = False                       # hide sidebars while reading webtoon
+        self._webtoon_dirty = True                        # rebuild webtoon pages on next entry
+        self._webtoon_syncing = False                     # avoid feedback loop during scroll sync
         self._engine_ready = False
 
         # Translation batch in progress: job id -> (page id, force overwrite).
@@ -317,6 +322,12 @@ class MainWindow(QMainWindow):
         self.export_button.setMenu(export_menu)
         self.bar.addWidget(self.export_button)
 
+        self.act_webtoon = Action(FIF.SCROLL, "条漫阅读", self)
+        self.act_webtoon.setCheckable(True)
+        self.act_webtoon.setToolTip(hint("整话连续下拉滚动阅读", "toggle_webtoon_mode"))
+        self.act_webtoon.toggled.connect(self.set_webtoon_mode)
+        self.bar.addAction(self.act_webtoon)
+
         self.theme_button = DropDownPushButton(FIF.PALETTE, "主题", self)
         theme_menu = RoundMenu(parent=self)
         for key, label in _THEME_LABELS.items():
@@ -372,6 +383,7 @@ class MainWindow(QMainWindow):
 
         # Left: pages.
         left = _pane(self.splitter)
+        self._left_pane = left
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 6)
         self.pages = PagesPanel(left)
@@ -382,11 +394,12 @@ class MainWindow(QMainWindow):
         self.pages.orderChanged.connect(self._on_order_changed)
         left_layout.addWidget(self.pages)
 
-        # Centre: the zoomable canvas with its floating bar.
+        # Centre: single-page canvas + continuous webtoon reader stacked.
         centre = _pane(self.splitter, "viewerPane")
         centre_layout = QVBoxLayout(centre)
         centre_layout.setContentsMargins(1, 1, 1, 1)
-        self.canvas = CanvasPane(centre)
+        self.centre_stack = QStackedWidget(centre)
+        self.canvas = CanvasPane(self.centre_stack)
         self.canvas.view.blockClicked.connect(self._on_block_clicked)
         self.canvas.view.blockGeometryChanged.connect(self._on_block_geometry_changed)
         self.canvas.view.blockAddRequested.connect(self._on_block_add_requested)
@@ -403,11 +416,25 @@ class MainWindow(QMainWindow):
         bar.translatePendingRequested.connect(self.translate_pending)
         bar.translateCancelRequested.connect(self.cancel_translation)
         bar.channelChosen.connect(self._on_channel_chosen)
+        bar.webtoonRequested.connect(self.toggle_webtoon_mode)
         self._refresh_channels()
-        centre_layout.addWidget(self.canvas)
+
+        self.webtoon = WebtoonReaderPane(self.centre_stack)
+        self.webtoon.exitRequested.connect(lambda: self.set_webtoon_mode(False))
+        self.webtoon.pageChanged.connect(self._on_webtoon_page_changed)
+        self.webtoon.pageActivated.connect(self._on_webtoon_page_activated)
+        self.webtoon.reprocessRequested.connect(self._on_reprocess_requested)
+        self.webtoon.overlayToggled.connect(self._on_webtoon_overlay_toggled)
+        self.webtoon.focusToggled.connect(self._on_webtoon_focus_toggled)
+        self.webtoon.overlayNeeded.connect(self._on_webtoon_overlay_needed)
+
+        self.centre_stack.addWidget(self.canvas)
+        self.centre_stack.addWidget(self.webtoon)
+        centre_layout.addWidget(self.centre_stack)
 
         # Right: proofreading cards, one per text block.
         right = _pane(self.splitter)
+        self._right_pane = right
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
         self.blocks_panel = BlocksPanel(right)
@@ -709,6 +736,7 @@ class MainWindow(QMainWindow):
             "QSplitter::handle { background: transparent; }"
         )
         self.canvas.apply_theme(dark)
+        self.webtoon.apply_theme(dark)
         self.blocks_panel.apply_theme(dark, self._accent)
         self._apply_titlebar_theme(dark)
 
@@ -798,6 +826,8 @@ class MainWindow(QMainWindow):
         self._data.clear()
         self._versions.clear()
         self._overlay_cache.clear()
+        self._webtoon_dirty = True
+        self.webtoon.clear()
 
     def _enter_project(self) -> None:
         project = self.project
@@ -812,6 +842,8 @@ class MainWindow(QMainWindow):
         self.project_label.show()
         self.setWindowTitle(f"{project.name} - {APP_TITLE}")
         self._refresh_actions()
+        if self._webtoon_mode:
+            self._rebuild_webtoon_if_needed()
         if project.pages:
             self.pages.select(project.pages[0].id)
         else:
@@ -825,6 +857,7 @@ class MainWindow(QMainWindow):
         self.act_capture.setEnabled(has_project)
         self.act_web.setEnabled(has_project)
         self.export_button.setEnabled(has_project)
+        self.act_webtoon.setEnabled(has_project)
 
     # -- importing -----------------------------------------------------------
     def import_files_dialog(self) -> None:
@@ -868,6 +901,7 @@ class MainWindow(QMainWindow):
             self.pages.add_page(entry.id, self.project.image_path(entry.id),
                                 self.project.page_status(entry.id))
         self.pages.select(added[0].id)
+        self._mark_webtoon_dirty()
         note = ""
         if self.config.auto_recognize:
             self.recognize_pages([entry.id for entry in added])
@@ -955,6 +989,7 @@ class MainWindow(QMainWindow):
             return
         self._versions[page_id] = self._versions.get(page_id, 0) + 1
         self._overlay_cache.pop(page_id, None)
+        self.webtoon.invalidate_page_overlay(page_id)
         if save:
             self._dirty.pop(page_id, None)
             self.project.save_page(page_id, data)
@@ -977,6 +1012,8 @@ class MainWindow(QMainWindow):
             self.canvas.show_page(pixmap, data.blocks if data else [])
             self._sync_overlay(page_id)
         self._refresh_blocks_panel(page_id)
+        if self._webtoon_mode and not self._webtoon_syncing:
+            self.webtoon.scroll_to_page(page_id)
         number = self.project.index_of(page_id) + 1
         self.set_status(f"第 {number}/{len(self.project.pages)} 页 · "
                         f"{self.project.entry(page_id).origin or path.name}")
@@ -1033,6 +1070,7 @@ class MainWindow(QMainWindow):
             table.pop(page_id, None)
         self.project.remove_page(page_id)
         self.pages.remove_page(page_id)
+        self._mark_webtoon_dirty()
         if self.project.pages:
             self.pages.select(self.project.pages[min(index, len(self.project.pages) - 1)].id)
         else:
@@ -1046,6 +1084,8 @@ class MainWindow(QMainWindow):
             self.project.reorder(ids)
         except ProjectError as exc:
             self._error("排序失败", str(exc))
+            return
+        self._mark_webtoon_dirty()
 
     # -- recognition ---------------------------------------------------------
     def recognize_pages(self, page_ids: List[str]) -> int:
@@ -1144,6 +1184,7 @@ class MainWindow(QMainWindow):
         self._data[page_id] = data
         self._versions[page_id] = self._versions.get(page_id, 0) + 1
         self._overlay_cache.pop(page_id, None)
+        self.webtoon.invalidate_page_overlay(page_id)
         self._dirty.pop(page_id, None)
         self.project.save_page(page_id, data)
         self.pages.update_status(page_id, data.status())
@@ -1165,6 +1206,8 @@ class MainWindow(QMainWindow):
         self.pages.update_status(page_id, previous)
         if page_id == self.pages.current_id():
             self._refresh_blocks_panel(page_id)
+        if self._webtoon_mode and not self._webtoon_syncing:
+            self.webtoon.scroll_to_page(page_id)
         number = self.project.index_of(page_id) + 1 if self.project else 0
         # Many pages can fail at once (e.g. the engine never loaded): report them together.
         self._failures.append((number, message.split("\n", 1)[0]))
@@ -1342,8 +1385,13 @@ class MainWindow(QMainWindow):
             self._sync_overlay(page_id)
 
     # -- translation ----------------------------------------------------------
-    def _build_translator(self):
+    def _build_translator(self, source_lang: Optional[str] = None):
         try:
+            if source_lang:
+                try:
+                    return self.translation_config.build_translator(source_lang=source_lang)
+                except TypeError:
+                    return self.translation_config.build_translator()
             return self.translation_config.build_translator()
         except TranslationError as exc:
             self._warn("翻译未配置",
@@ -1391,7 +1439,11 @@ class MainWindow(QMainWindow):
         if not jobs:
             self.set_status(f"没有需要翻译的内容{note}。已校对或手改过的译文会被保留。")
             return
-        translator = self._build_translator()
+        all_sources = [src for _, items in jobs for _, src in items]
+        eff_lang = infer_source_lang(all_sources, self.translation_config.source_lang)
+        translator = self._build_translator(
+            source_lang=eff_lang if eff_lang != self.translation_config.source_lang else None
+        )
         if translator is None:
             return
         self._begin_translation(jobs, translator, force=False)
@@ -1559,6 +1611,119 @@ class MainWindow(QMainWindow):
     def _on_overlay_toggled(self, checked: bool) -> None:
         self._overlay_pref = checked
         self.canvas.view.show_overlay(checked)
+        self.webtoon.set_show_overlay(checked)
+
+    # -- webtoon continuous reader -------------------------------------------
+    def toggle_webtoon_mode(self) -> None:
+        self.set_webtoon_mode(not self._webtoon_mode)
+
+    def set_webtoon_mode(self, enabled: bool) -> None:
+        if enabled and self.project is None:
+            self.act_webtoon.blockSignals(True)
+            self.act_webtoon.setChecked(False)
+            self.act_webtoon.blockSignals(False)
+            self._warn("还没有项目", "请先新建或打开一个项目。")
+            return
+        enabled = bool(enabled)
+        if enabled == self._webtoon_mode:
+            return
+        self._webtoon_mode = enabled
+        self.act_webtoon.blockSignals(True)
+        self.act_webtoon.setChecked(enabled)
+        self.act_webtoon.blockSignals(False)
+        if enabled:
+            self._rebuild_webtoon_if_needed()
+            self.webtoon.set_show_overlay(self._overlay_pref)
+            self.centre_stack.setCurrentIndex(1)
+            current = self.pages.current_id()
+            if current:
+                self.webtoon.scroll_to_page(current)
+            self._apply_webtoon_focus(self._webtoon_focus)
+            self.set_status("条漫阅读模式 · 双击任意画面可切回单页精修，空格切换原图/叠图")
+        else:
+            self._apply_webtoon_focus(False)
+            self.centre_stack.setCurrentIndex(0)
+            current = self.webtoon.current_page_id() or self.pages.current_id()
+            if current and current != self.pages.current_id():
+                self.pages.select(current)
+            elif current:
+                self._sync_overlay(current)
+            self.set_status("已切回单页精修模式")
+
+    def _mark_webtoon_dirty(self) -> None:
+        self._webtoon_dirty = True
+        if self._webtoon_mode:
+            self._rebuild_webtoon_if_needed()
+
+    def _rebuild_webtoon_if_needed(self) -> None:
+        if not self._webtoon_dirty or self.project is None:
+            return
+        entries = [(page.id, self.project.image_path(page.id)) for page in self.project.pages]
+        self.webtoon.set_pages(entries)
+        for page_id, (version, pixmap) in self._overlay_cache.items():
+            if version == self._versions.get(page_id, 0):
+                self.webtoon.set_page_overlay(page_id, pixmap.toImage())
+        self._webtoon_dirty = False
+
+    def _on_webtoon_page_changed(self, page_id: str) -> None:
+        if not self._webtoon_mode or not page_id:
+            return
+        if page_id != self.pages.current_id():
+            self._webtoon_syncing = True
+            try:
+                self.pages.select(page_id)
+            finally:
+                self._webtoon_syncing = False
+
+    def _on_webtoon_page_activated(self, page_id: str, img_x: int, img_y: int) -> None:
+        self.set_webtoon_mode(False)
+        if page_id and page_id != self.pages.current_id():
+            self.pages.select(page_id)
+        data = self._page_data(page_id)
+        if data is not None:
+            for idx, blk in enumerate(data.blocks):
+                x1, y1, x2, y2 = blk.bbox
+                if x1 <= img_x <= x2 and y1 <= img_y <= y2:
+                    self.canvas.view.select_block(idx)
+                    self.canvas.view.reveal_block(idx)
+                    self.blocks_panel.select(idx, scroll=True)
+                    self._describe_block(idx)
+                    break
+
+    def _on_webtoon_overlay_toggled(self, checked: bool) -> None:
+        self._overlay_pref = checked
+        if checked:
+            self._on_webtoon_overlay_needed(self.webtoon.current_page_id())
+        current = self.pages.current_id()
+        if current:
+            data = self._data.get(current)
+            if has_translation(data):
+                self.canvas.bar.set_overlay_state(True, OVERLAY_HINT_ON, checked=checked)
+                self.canvas.view.show_overlay(checked)
+
+    def _on_webtoon_focus_toggled(self, focused: bool) -> None:
+        self._webtoon_focus = focused
+        if self._webtoon_mode:
+            self._apply_webtoon_focus(focused)
+
+    def _apply_webtoon_focus(self, focused: bool) -> None:
+        self._left_pane.setVisible(not focused)
+        self._right_pane.setVisible(not focused)
+
+    def _on_webtoon_overlay_needed(self, page_id: str) -> None:
+        if self.project is None or not page_id:
+            return
+        data = self._page_data(page_id)
+        if not has_translation(data):
+            return
+        version = self._versions.get(page_id, 0)
+        cached = self._overlay_cache.get(page_id)
+        if cached is not None and cached[0] == version:
+            self._overlay_cache.move_to_end(page_id)
+            self.webtoon.set_page_overlay(page_id, cached[1].toImage())
+            return
+        assert data is not None
+        self.overlay.request(page_id, version, self.project.image_path(page_id), data)
 
     def _on_boxes_toggled(self, visible: bool) -> None:
         self.config.show_boxes = visible
@@ -1574,6 +1739,8 @@ class MainWindow(QMainWindow):
         if page_id == self.pages.current_id():
             self.canvas.view.set_overlay(pixmap)
             self._apply_overlay_pref()
+        if not self._webtoon_dirty:
+            self.webtoon.set_page_overlay(page_id, image)
 
     def _on_overlay_failed(self, page_id: str, version: int, message: str) -> None:
         if version != self._versions.get(page_id, 0) or page_id != self.pages.current_id():

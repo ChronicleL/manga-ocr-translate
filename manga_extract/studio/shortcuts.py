@@ -35,6 +35,7 @@ SHORTCUTS: List[Shortcut] = [
     Shortcut("review_and_next", "Ctrl+Return", "标记当前块已校对并跳到下一块"),
     Shortcut("review_all_blocks", "Ctrl+Shift+Return", "把本页所有文本块标记为已校对（再按一次取消）"),
     Shortcut("toggle_boxes", "Ctrl+B", "显示 / 隐藏文本块框"),
+    Shortcut("toggle_webtoon_mode", "Ctrl+R", "切换条漫下拉阅读模式"),
 ]
 
 _BY_NAME: Dict[str, Shortcut] = {item.name: item for item in SHORTCUTS}

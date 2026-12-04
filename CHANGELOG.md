@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+### 条漫长图检测、英文 OCR 修复与条漫连续阅读模式（2026-12）
+- **Added**：
+  - **条漫下拉阅读模式**（`manga_extract/studio/webtoon_view.py`、`main_window.py`、`floating_bar.py`、`shortcuts.py`）：支持通过顶栏「条漫阅读」、悬浮栏卷轴按钮或 `Ctrl+R` 切换全话连续下拉阅读；支持 `Ctrl+滚轮` 缩放宽度、`空格` 实时切换原图/叠图、「专注阅读」隐藏左右栏、滚动联动页码、以及双击任意画面跳转单页精修定位；超长图按 `2048px` 分段懒加载与释放，避免纹理上限和内存占用过高。
+  - **长图自动滑窗切分检测**（`detector.py`）：针对 `height > width * 2.2` 且高度超过阈值的超长条漫自动启用重叠滑窗切片检测，优先保留未被切片边界截断的完整检测框与文本行并全局去重合并。
+  - **翻译源语言自动推断**（`translation.py`、`main_window.py`）：新增 `infer_source_lang`，按批文本脚本比例自动识别英文条漫等实际语种，动态适配系统提示词及 Web 翻译参数。
+- **Fixed**：
+  - **英文 OCR (`TrOCRRecognizer`) 修复**（`recognizer.py`）：优先使用 `TrOCRProcessor.from_pretrained` 并以 `images=` 关键字传参（移除文本专用 `padding=True`），解决新版 `transformers` 下 `AutoProcessor` 返回 `RobertaTokenizer` 导致崩溃的问题。
+  - **英文多行拼接与路由优化**（`pipeline.py`、`reading_order.py`）：修复英文多行块拼接缺空格及句末冒号被误转为省略号的问题；英文占优页面自动将同页误标为 `ja/unknown` 的横排块路由至英文识别器；条漫长图切换为自上而下的阅读排序。
+- **Tests**：新增 [`tests/test_webtoon_and_eng_pipeline.py`](tests/test_webtoon_and_eng_pipeline.py)，离屏全量测试（505 项）全部通过。
+
+---
+
 ### 项目整理与统一启动入口（2026-12）
 - **Added**：新增统一工作台启动选择窗口（`scripts/run_launcher.py`）与唯一启动脚本 `run.bat`，支持启动时图形化卡片选择或快捷键 `1`/`2` 进入「漫画汉化工作台」或「小说翻译工作台」，并支持 `--manga` / `--novel` 直达参数（`manga_extract/studio/app.py` 与 `novel_studio/app.py` 抽离 `launch_with_app` 复用同一 `QApplication`）；移除冗余的 `run_studio.bat` 与 `run_novel.bat`。
 - **Removed**：移除旧版 `customtkinter` 悬浮窗工具（`run_gui.bat`、`scripts/run_gui.py`、`manga_extract/gui/`、`packaging/manga_ocr_translate.spec`、`packaging/README.txt`），移除 `requirements/requirements.txt` 中的 `customtkinter` 依赖及 `packaging/build_release.ps1` 的 `-App legacy` 分支；清理前源码与本地配置已打包备份至 `backups/backup-before-cleanup-20261202.zip`。

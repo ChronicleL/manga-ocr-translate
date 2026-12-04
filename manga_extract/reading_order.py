@@ -277,8 +277,36 @@ def _split_block(block: TextBlock) -> Tuple[bool, List[TextBlock]]:
     return split_any, sub_blocks
 
 
+def _sort_blocks_webtoon(block_list: List[TextBlock], flip_lr: bool) -> List[TextBlock]:
+    """Sort tall webtoon strips strictly top-to-bottom (breaking ties horizontally)."""
+    by_y = sorted(
+        block_list,
+        key=lambda b: ((b.xyxy[1] + b.xyxy[3]) / 2.0, b.xyxy[1]),
+    )
+    rows: List[List[TextBlock]] = []
+    for blk in by_y:
+        cy = (blk.xyxy[1] + blk.xyxy[3]) / 2.0
+        h = max(1, blk.xyxy[3] - blk.xyxy[1])
+        if rows:
+            ref = rows[-1][0]
+            ref_cy = (ref.xyxy[1] + ref.xyxy[3]) / 2.0
+            ref_h = max(1, ref.xyxy[3] - ref.xyxy[1])
+            if abs(cy - ref_cy) <= min(h, ref_h) * 0.45:
+                rows[-1].append(blk)
+                continue
+        rows.append([blk])
+
+    ordered: List[TextBlock] = []
+    for row in rows:
+        row.sort(key=lambda b: -((b.xyxy[0] + b.xyxy[2]) / 2.0) if flip_lr else ((b.xyxy[0] + b.xyxy[2]) / 2.0))
+        ordered.extend(row)
+    for idx, blk in enumerate(ordered):
+        blk.weight = float(idx)
+    return ordered
+
+
 def _sort_blocks(block_list: List[TextBlock], im_w: int, im_h: int) -> List[TextBlock]:
-    """Sort blocks into manga reading order using a mirrored 3x4 grid."""
+    """Sort blocks into manga reading order using a mirrored 3x4 grid (or top-to-bottom for webtoons)."""
     if not block_list:
         return block_list
 
@@ -288,6 +316,9 @@ def _sort_blocks(block_list: List[TextBlock], im_w: int, im_h: int) -> List[Text
     # For mostly-Japanese pages, mirror the horizontal axis so that the
     # rightmost blocks sort first (manga is read right-to-left).
     flip_lr = num_ja > len(block_list) / 2
+
+    if im_w > 0 and im_h > im_w * 2.2:
+        return _sort_blocks_webtoon(block_list, flip_lr)
 
     im_oriw = im_w
     eff_w = im_w / 2 if im_w > im_h else im_w

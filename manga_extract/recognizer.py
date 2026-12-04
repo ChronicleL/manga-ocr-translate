@@ -150,7 +150,7 @@ class TrOCRRecognizer:
             os.environ["HF_ENDPOINT"] = hf_endpoint
 
         import torch
-        from transformers import AutoProcessor, VisionEncoderDecoderModel
+        from transformers import AutoProcessor, TrOCRProcessor, VisionEncoderDecoderModel
 
         if threads and threads > 0:
             torch.set_num_threads(threads)
@@ -163,7 +163,12 @@ class TrOCRRecognizer:
         else:
             dev = "cpu"          # unknown/DML → CPU fallback
 
-        self._processor = AutoProcessor.from_pretrained(model_name)
+        # Note: in recent transformers versions AutoProcessor.from_pretrained() on
+        # microsoft/trocr-base-printed returns RobertaTokenizer instead of TrOCRProcessor.
+        try:
+            self._processor = TrOCRProcessor.from_pretrained(model_name)
+        except Exception:
+            self._processor = AutoProcessor.from_pretrained(model_name)
         self._model = VisionEncoderDecoderModel.from_pretrained(model_name).to(dev)
         self._model.eval()
         self._torch = torch
@@ -184,7 +189,7 @@ class TrOCRRecognizer:
         if image_bgr is None or image_bgr.size == 0:
             return ""
         pil = self._to_pil(image_bgr)
-        pixel_values = (self._processor(pil, return_tensors="pt")
+        pixel_values = (self._processor(images=pil, return_tensors="pt")
                         .pixel_values.to(self._model.device))
         with self._torch.inference_mode():
             generated = self._model.generate(pixel_values, max_new_tokens=MAX_NEW_TOKENS)
@@ -212,7 +217,7 @@ class TrOCRRecognizer:
         for start in range(0, len(pending), self.batch_size):
             chunk = pending[start:start + self.batch_size]
             pils = [pil for _, pil in chunk]
-            pixel_values = (self._processor(pils, return_tensors="pt", padding=True)
+            pixel_values = (self._processor(images=pils, return_tensors="pt")
                             .pixel_values.to(self._model.device))
             with self._torch.inference_mode():
                 generated = self._model.generate(pixel_values, max_new_tokens=MAX_NEW_TOKENS)
